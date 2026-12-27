@@ -1,0 +1,40 @@
+name: Setup Mokksy
+description: Download, cache and optionally start the Mokksy mock server
+branding:
+  icon: server
+  color: purple
+
+inputs:
+  version:
+    description: "'latest' or a full version such as 1.0.0"
+    default: latest
+  start-server:
+    description: Start the server for the rest of the job
+    default: "false"
+  port:
+    description: Port to listen on; 0 picks a free one
+    default: "0"
+  stubs:
+    description: YAML stub file to load at startup
+  startup-timeout:
+    description: Seconds to wait for the server to become healthy
+    default: "30"
+  publish-logs:
+    description: "When to print the server log and upload it as an artifact: always, never or on-failure. The artifact is not secret-masked."
+    default: on-failure
+  token:
+    description: Token used to look up the latest release
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+  job-status:
+    description: Internal, do not set. Tells the cleanup step whether the job failed.
+    default: ${{ job.status }}
+
+outputs:
+  port:
+    description: Port the server listens on, also exported as MOKKSY_PORT
+
+runs:
+  using: node24
+  main: dist/index.js
+  post: dist/index.js
+  post-if: always()

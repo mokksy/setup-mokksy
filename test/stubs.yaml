@@ -1,0 +1,6 @@
+stubs:
+  - name: hello
+    path: /hello
+    respond:
+      kind: raw
+      body: Hello
