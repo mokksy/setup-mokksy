@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "spec17-stdio": {
+      "type": "stdio",
+      "command": "spec17",
+      "args": [
+        "--stdio-mcp",
+        "--no-http-mcp",
+        "--no-ui"
+      ]
+    },
+    "codegraph": {
+      "type": "stdio",
+      "command": "codegraph",
+      "args": [
+        "serve",
+        "--mcp"
+      ],
+      "alwaysLoad": true
+    }
+  }
+}

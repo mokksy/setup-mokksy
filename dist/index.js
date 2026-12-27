@@ -27,7 +27,7 @@ import { default as __WEBPACK_EXTERNAL_MODULE_fs_promises_f8dae9d1_default__, re
 import { promisify as __WEBPACK_EXTERNAL_MODULE_util_promisify__ } from "util";
 import { chmod as __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_chmod__, mkdtemp as __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_mkdtemp__, readFile as __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_readFile__, rename as __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_rename__ } from "node:fs/promises";
 import { dirname as __WEBPACK_EXTERNAL_MODULE_node_path_02319fef_dirname__, join as __WEBPACK_EXTERNAL_MODULE_node_path_02319fef_join__ } from "node:path";
-import { spawn as __WEBPACK_EXTERNAL_MODULE_node_child_process_7aa195c7_spawn__ } from "node:child_process";
+import { execFileSync as __WEBPACK_EXTERNAL_MODULE_node_child_process_7aa195c7_execFileSync__, spawn as __WEBPACK_EXTERNAL_MODULE_node_child_process_7aa195c7_spawn__ } from "node:child_process";
 import { setTimeout as __WEBPACK_EXTERNAL_MODULE_node_timers_promises_eb16eb97_setTimeout__ } from "node:timers/promises";
 /******/ var __webpack_modules__ = ({
 
@@ -93586,13 +93586,13 @@ function info(message) {
  * @param name The name of the output group
  */
 function startGroup(name) {
-    core_issue('group', name);
+    issue('group', name);
 }
 /**
  * End an output group.
  */
 function endGroup() {
-    core_issue('endgroup');
+    issue('endgroup');
 }
 /**
  * Wrap an asynchronous function call in a group.
@@ -153990,7 +153990,10 @@ function assetName(version, platform, arch) {
 
 function parseVersion(input) {
   const version = input.replace(/^v/, "");
-  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) {
+  const identifier = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
+  const semver = new RegExp(`^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(${identifier}))?(?:\\+${identifier})?$`);
+  const match = semver.exec(version);
+  if (!match || match[1]?.split(".").some((id) => /^0\d+$/.test(id))) {
     throw new Error(`Invalid version '${input}': use 'latest' or a full version such as 1.0.0`);
   }
   return version;
@@ -154007,6 +154010,14 @@ function parsePublishLogs(input) {
     throw new Error(`Invalid publish-logs '${input}': use always, never or on-failure`);
   }
   return input;
+}
+
+function parseStartupTimeout(input) {
+  const ms = Math.ceil(Number(input) * 1000);
+  if (!Number.isFinite(ms) || ms < 1 || ms > 2_147_483_647) {
+    throw new Error("startup-timeout must be a positive number of seconds up to 2147483.647");
+  }
+  return ms;
 }
 
 async function verifyChecksum(file, published) {
@@ -154031,7 +154042,7 @@ function readLog(logFile) {
 /** The log may hold request content, which must not run as workflow commands. */
 function logBlock(log, token = __WEBPACK_EXTERNAL_MODULE_node_crypto_803ecaf5_randomUUID__().replaceAll("-", "")) {
   const end = log.endsWith("\n") ? "" : "\n";
-  return `::group::Mokksy server log\n::stop-commands::${token}\n${log}${end}::${token}::\n::endgroup::\n`;
+  return `::group::📋 Mokksy server log\n::stop-commands::${token}\n${log}${end}::${token}::\n::endgroup::\n`;
 }
 
 function kill(pid) {
@@ -154042,9 +154053,67 @@ function kill(pid) {
   }
 }
 
-async function stopServer({ pid, logFile, publishLogs, jobStatus, write = (s) => process.stdout.write(s), upload }) {
-  if (pid) kill(pid);
-  if (!logFile || publishLogs === "never" || (publishLogs !== "always" && jobStatus === "success")) return;
+/** The process start time, which tells the server apart from a later process with the same pid. */
+function processIdentity(pid) {
+  try {
+    if (process.platform === "linux") {
+      const stat = __WEBPACK_EXTERNAL_MODULE_node_fs_75ed2103_readFileSync__(`/proc/${pid}/stat`, "utf8");
+      // the fields follow the process name, which may itself hold spaces
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    }
+    const [command, args] = process.platform === "win32"
+      ? ["powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${Number(pid)}).StartTime.ToFileTimeUtc()`]]
+      : ["ps", ["-o", "lstart=", "-p", String(pid)]];
+    return __WEBPACK_EXTERNAL_MODULE_node_child_process_7aa195c7_execFileSync__(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+
+async function terminate(pid, identity) {
+  if (identity) {
+    const current = processIdentity(pid);
+    if (current !== identity) return !current && alive(pid) ? "unconfirmed" : "gone";
+  }
+  if (!alive(pid)) return "gone";
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // alive() below tells whether it matters
+    }
+    for (let i = 0; i < 20; i++) {
+      if (!alive(pid)) return "stopped";
+      await __WEBPACK_EXTERNAL_MODULE_node_timers_promises_eb16eb97_setTimeout__(100);
+    }
+  }
+  return "unconfirmed";
+}
+
+async function stopServer({ pid, identity, logFile, publishLogs, jobStatus, write = (s) => process.stdout.write(s), upload }) {
+  if (pid) {
+    const messages = {
+      stopped: "🛑 Mokksy server stopped",
+      gone: "Mokksy server had already exited",
+      unconfirmed: `::warning::⚠️ Could not confirm that the Mokksy server (pid ${pid}) stopped`,
+    };
+    write(`${messages[await terminate(pid, identity)]}\n`);
+  }
+  if (!logFile) return;
+  if (publishLogs === "never" || (publishLogs !== "always" && jobStatus === "success")) {
+    const why = publishLogs === "never" ? "" : ", the job succeeded";
+    write(`Server log not published (publish-logs: ${publishLogs}${why})\n`);
+    return;
+  }
   write(logBlock(readLog(logFile)));
   await upload?.(logFile);
 }
@@ -154059,14 +154128,14 @@ async function healthy(port, timeoutMs) {
 }
 
 /** Starts a server that outlives this process and resolves once it is healthy. */
-async function startServer({ bin, port, stubs, logFile, timeoutMs, onSpawn }) {
+async function startServer({ bin, port, stubs, logFile, timeoutMs, includeLogInError = true, onSpawn }) {
   const args = ["--port", String(port), ...(stubs ? ["--config", stubs] : [])];
   const log = __WEBPACK_EXTERNAL_MODULE_node_fs_75ed2103_openSync__(logFile, "w");
   const child = __WEBPACK_EXTERNAL_MODULE_node_child_process_7aa195c7_spawn__(bin, args, { detached: true, stdio: ["ignore", log, log] });
   __WEBPACK_EXTERNAL_MODULE_node_fs_75ed2103_closeSync__(log);
   let failure;
   child.once("error", (e) => (failure = e));
-  child.once("exit", (code) => (failure ??= new Error(`mokksy exited before it was ready (code ${code})`)));
+  child.once("exit", (code, signal) => (failure ??= new Error(code === null ? `killed by ${signal}` : `exited with code ${code}`)));
   child.unref();
   if (child.pid) onSpawn?.(child.pid);
 
@@ -154077,10 +154146,14 @@ async function startServer({ bin, port, stubs, logFile, timeoutMs, onSpawn }) {
     if (actual !== null && (await healthy(actual, deadline - Date.now())) && !failure) {
       return { port: actual, logFile };
     }
-    await __WEBPACK_EXTERNAL_MODULE_node_timers_promises_eb16eb97_setTimeout__(100);
+    await __WEBPACK_EXTERNAL_MODULE_node_timers_promises_eb16eb97_setTimeout__(Math.max(0, Math.min(100, deadline - Date.now())));
   }
   if (child.pid) kill(child.pid);
-  throw failure ?? new Error(`mokksy was not healthy within ${timeoutMs / 1000}s`);
+  const what = failure?.message ?? `not healthy within ${timeoutMs / 1000}s`;
+  const reason = includeLogInError
+    ? readLog(logFile).split(/\r?\n/).filter((line) => line && !line.startsWith("MOKKSY_LISTENING ")).at(-1)
+    : undefined;
+  throw new Error(`Mokksy did not start: ${what}${reason ? `: ${reason.slice(0, 500)}` : ""}`);
 }
 
 ;// ./src/index.js
@@ -154102,11 +154175,15 @@ async function latestVersion(token) {
   return (await response.json()).tag_name;
 }
 
+// (ACT-4) Reuse cached releases and cache verified downloads.
 async function install(version) {
   const asset = assetName(version, process.platform, process.arch);
-  const cached = find("mokksy", version, process.arch);
-  if (cached) return cached;
-  const url = `https://github.com/${REPO}/releases/download/${version}/${asset}`;
+  // The tool cache strips SemVer build metadata from its version key.
+  const [cacheVersion, metadata] = version.split("+");
+  const tool = metadata ? `mokksy+${metadata}` : "mokksy";
+  const cached = find(tool, cacheVersion, process.arch);
+  if (cached) return { directory: cached, source: "from tool cache" };
+  const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(version)}/${encodeURIComponent(asset)}`;
   const archive = await downloadTool(url);
   await verifyChecksum(archive, await __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_readFile__(await downloadTool(`${url}.sha256`), "utf8"));
   // PowerShell's Expand-Archive insists on the .zip extension, which downloadTool does not add
@@ -154117,33 +154194,42 @@ async function install(version) {
   } else {
     extracted = await extractTar(archive);
   }
-  return cacheDir(extracted, "mokksy", version, process.arch);
+  return { directory: await cacheDir(extracted, tool, cacheVersion, process.arch), source: "downloaded" };
 }
 
 async function uploadLog(logFile) {
-  // names must be unique in a run, and every matrix leg has the same job id
-  const name = `mokksy-log-${process.env.GITHUB_JOB}-${process.env.GITHUB_RUN_ATTEMPT}-${__WEBPACK_EXTERNAL_MODULE_node_crypto_803ecaf5_randomUUID__().slice(0, 8)}`;
+  const { GITHUB_JOB, RUNNER_OS, RUNNER_ARCH, GITHUB_RUN_ATTEMPT } = process.env;
+  // the random part keeps names unique when a job uses the action more than once
+  const name = `mokksy-log-${GITHUB_JOB}-${RUNNER_OS}-${RUNNER_ARCH}-${GITHUB_RUN_ATTEMPT}-${__WEBPACK_EXTERNAL_MODULE_node_crypto_803ecaf5_randomUUID__().slice(0, 8)}`;
+  let failure;
+  // the artifact library is chatty
+  startGroup("📤 Uploading server log");
   try {
     await new DefaultArtifactClient().uploadArtifact(name, [logFile], __WEBPACK_EXTERNAL_MODULE_node_path_02319fef_dirname__(logFile));
   } catch (error) {
-    warning(`Could not upload the server log: ${error.message}`);
+    failure = error;
   }
+  endGroup();
+  if (failure) warning(`⚠️ Could not upload the server log: ${failure.message}`);
+  else info(`📎 Server log saved as artifact ${name} (see the run summary)`);
 }
 
 async function main() {
   const requested = getInput("version") || "latest";
   const version = parseVersion(requested === "latest" ? await latestVersion(getInput("token")) : requested);
-  const directory = await install(version);
+  if (requested === "latest") info(`The latest release is ${version}`);
+  const { directory, source } = await install(version);
   const bin = __WEBPACK_EXTERNAL_MODULE_node_path_02319fef_join__(directory, process.platform === "win32" ? "mokksy.exe" : "mokksy");
   if (process.platform !== "win32") await __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_chmod__(bin, 0o755);
+  // (ACT-4) Expose the installed binary to subsequent steps.
   addPath(directory);
   exportVariable("MOKKSY_BIN", bin);
-  info(`Installed mokksy ${version}`);
+  info(`✅ mokksy ${version} ready (${source})`);
 
+  // (ACT-5) Start the server only when requested.
   if (!getBooleanInput("start-server")) return;
   const port = parsePort(getInput("port") || "0");
-  const timeout = Number(getInput("startup-timeout") || "30");
-  if (!(timeout > 0)) throw new Error("startup-timeout must be a positive number of seconds");
+  const timeoutMs = parseStartupTimeout(getInput("startup-timeout") || "30");
   const publishLogs = parsePublishLogs(getInput("publish-logs") || "on-failure");
   const logFile = __WEBPACK_EXTERNAL_MODULE_node_path_02319fef_join__(await __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_mkdtemp__(__WEBPACK_EXTERNAL_MODULE_node_path_02319fef_join__(process.env.RUNNER_TEMP || __WEBPACK_EXTERNAL_MODULE_node_os_e12349cb_tmpdir__(), "mokksy-")), "server.log");
   saveState("logFile", logFile);
@@ -154154,24 +154240,27 @@ async function main() {
       port,
       stubs: getInput("stubs"),
       logFile,
-      timeoutMs: timeout * 1000,
-      onSpawn: (pid) => saveState("pid", pid),
+      timeoutMs,
+      includeLogInError: publishLogs !== "never",
+      onSpawn: (pid) => {
+        saveState("pid", pid);
+        saveState("identity", processIdentity(pid));
+      },
     });
   } catch (error) {
     // already killed; the OS may give its pid to another process before the post step
     saveState("pid", "");
-    // the post step stays quiet if the workflow ignores this failure
-    if (publishLogs !== "never") process.stdout.write(logBlock(await __WEBPACK_EXTERNAL_MODULE_node_fs_promises_4a3ebc43_readFile__(logFile, "utf8").catch(() => "")));
     throw error;
   }
   exportVariable("MOKKSY_PORT", server.port);
   setOutput("port", server.port);
-  info(`mokksy is listening on port ${server.port}`);
+  info(`🚀 Mokksy is listening on http://127.0.0.1:${server.port} (MOKKSY_PORT=${server.port})`);
 }
 
 if (getState("isPost")) {
   stopServer({
     pid: Number(getState("pid")),
+    identity: getState("identity"),
     logFile: getState("logFile"),
     publishLogs: getInput("publish-logs") || "on-failure",
     jobStatus: getInput("job-status"),
@@ -154179,6 +154268,6 @@ if (getState("isPost")) {
   }).catch((error) => warning(error.message));
 } else {
   saveState("isPost", "true");
-  main().catch((error) => setFailed(error.message));
+  main().catch((error) => setFailed(`❌ ${error.message}`));
 }
 

@@ -5,40 +5,59 @@ on:
   pull_request:
   push:
     branches: [ main ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   check:
+    name: 🧪 Unit tests, bundle and specs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Spec17 compares requirement changes against the base commit.
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm test
-      - run: npm run build
       - name: Check that dist/ matches the sources
         run: |
-          git add --intent-to-add dist
-          git diff --exit-code dist
+          bundle=$(mktemp -d)
+          ./node_modules/.bin/ncc build src/index.js -o "$bundle" --license licenses.txt
+          diff -qr dist "$bundle"
+      - name: Check requirements with Spec17
+        uses: kpavlov/spec17@8b3de6660db9de32203b813c5e2288b246584a50 # v0.13.0
+        with:
+          version: 0.13.0
+          summary: changes,problems,coverage
+          # Spec17 does not detect the test tags in the workflow's shell steps.
+          fail-on: invalid_tests,spec_issues
 
-  install:
+  e2e:
+    name: 🧩 E2E (${{ matrix.os }})
     needs: check
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest ]
+        # pull requests use Linux only; Windows and macOS runners are slower and cost more
+        os: ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-latest", "ubuntu-24.04-arm"]'
+          || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./
+      - name: 📦 Install only
+        uses: ./
         with:
           version: 1.0.0-alpha.2
       - name: The binary is installed and nothing is running
@@ -47,24 +66,14 @@ jobs:
           [ "$(mokksy --version | tr -d '\r')" = "mokksy 1.0.0-alpha.2" ]
           "$MOKKSY_BIN" --version
           [ -z "${MOKKSY_PORT:-}" ]
-
-  server:
-    needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest ]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./
+          echo "✅ installed, no server running"
+      - name: 🚀 Start with stubs on a free port
+        uses: ./
         id: mokksy
         with:
           start-server: true
           stubs: test/stubs.yaml
+          startup-timeout: "30.0005"
           publish-logs: always
       - name: A later step reaches the server on the published port
         env:
@@ -75,7 +84,9 @@ jobs:
           [ "$PORT" = "$MOKKSY_PORT" ]
           [ "$(curl -fsS "http://127.0.0.1:$PORT/__mokksy/health")" = ok ]
           [ "$(curl -fsS "http://127.0.0.1:$MOKKSY_PORT/hello")" = Hello ]
-      - uses: ./
+          echo "✅ health and stub answer on port $PORT"
+      - name: 🔢 Start on a fixed port
+        uses: ./
         id: fixed
         with:
           start-server: true
@@ -88,22 +99,28 @@ jobs:
           [ "$PORT" = 14242 ]
           [ "$MOKKSY_PORT" = 14242 ]
           curl -fsS http://127.0.0.1:14242/__mokksy/health
-      - uses: ./
+          echo
+          echo "✅ fixed port 14242 is used"
+      - name: 💥 Broken stubs (the error is expected)
+        uses: ./
         id: broken
         continue-on-error: true
         with:
           start-server: true
           stubs: test/broken-stubs.yaml
+          publish-logs: never
       - name: A broken stub file fails the step
         env:
           OUTCOME: ${{ steps.broken.outcome }}
         run: |
           # [ACT-8]
           [ "$OUTCOME" = failure ]
+          echo "✅ the broken stub file failed the step, as expected"
 
   # the log is uploaded by the post step, so only a later job can see it
   published-logs:
-    needs: server
+    name: 📎 Published logs
+    needs: e2e
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -111,6 +128,11 @@ jobs:
           pattern: mokksy-log-*
           path: logs
       - name: Every runner published the log of its server
+        env:
+          EXPECTED: ${{ github.event_name == 'pull_request' && 2 || 4 }}
         run: |
           # [ACT-9]
-          [ "$(grep -rl 'GET /hello' logs | wc -l)" -ge 4 ]
+          found=$(grep -rl 'GET /hello' logs | wc -l)
+          echo "server logs with the stubbed request: $found, expected: $EXPECTED"
+          [ "$found" -ge "$EXPECTED" ]
+          echo "✅ every runner published its log"
