@@ -16,6 +16,9 @@ jobs:
   check:
     name: 🧪 Unit tests, bundle and specs
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # Spec17 comments on the pull request
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,10 +36,12 @@ jobs:
           ./node_modules/.bin/ncc build src/index.js -o "$bundle" --license licenses.txt
           diff -qr dist "$bundle"
       - name: Check requirements with Spec17
-        uses: kpavlov/spec17@8b3de6660db9de32203b813c5e2288b246584a50 # v0.13.0
+        uses: kpavlov/spec17@fc899bdea49b499809251a0c28a9a674f7c7fd76 # main, not yet released
         with:
-          version: 0.13.0
+          version: latest
           summary: changes,problems,coverage
+          pr-comment: true
+          requirement-diffs: true
           # Spec17 does not detect the test tags in the workflow's shell steps.
           fail-on: invalid_tests,spec_issues
 
